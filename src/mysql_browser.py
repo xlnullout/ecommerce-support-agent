@@ -10,17 +10,27 @@ import httpx
 import pandas as pd
 import streamlit as st
 
+from login_ui import require_login
+
 AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:8080")
 
 
-@st.cache_data(ttl=10)
 def api_get(path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    response = httpx.get(f"{AGENT_URL}{path}", params=params, timeout=10)
+    response = httpx.get(
+        f"{AGENT_URL}{path}",
+        params=params,
+        timeout=10,
+        headers={"Authorization": "Bearer " + session["access_token"]},
+    )
     response.raise_for_status()
     return response.json()
 
 
 st.set_page_config(page_title="MySQL 数据浏览器", page_icon="🗄️", layout="wide")
+session = require_login(AGENT_URL)
+if session["role"] != "admin":
+    st.error("需要管理员权限")
+    st.stop()
 st.title("MySQL 业务数据浏览器")
 st.caption("只读页面：通过 FastAPI 查看数据，不能 UPDATE 或 DELETE。")
 

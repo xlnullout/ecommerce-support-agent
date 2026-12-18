@@ -25,11 +25,12 @@
 
 ```mermaid
 flowchart LR
-    U["用户 / Streamlit"] --> API["FastAPI + SSE"]
-    API --> G["LangGraph Agent"]
-    G --> LLM["Qwen"]
+    U["用户 / Streamlit"] --> API["FastAPI · JWT 鉴权 / SSE"]
+    API --> G["LangGraph · 用户会话隔离"]
+    G -. 可选 .-> LLM["Qwen"]
+    G --> MOCK["本机默认 Mock"]
     G --> RAG["政策 RAG"]
-    G --> TOOLS["订单 / 退款 / 工单工具"]
+    G --> TOOLS["校验订单授权与尾号 · 工单需确认"]
     RAG --> BGE["BGE Embedding"]
     RAG --> CHROMA["Chroma"]
     TOOLS --> MYSQL["MySQL"]
@@ -55,41 +56,45 @@ flowchart LR
 路由、退款规则、身份校验和工单幂等共 34 条确定性验收用例，当前为 34/34 通过。详细
 结果见 [`data/evaluation/agent_report.json`](data/evaluation/agent_report.json)。
 
-## 快速开始
+## Windows 本地版快速开始
 
-Windows 用户可从 [`START_HERE.md`](START_HERE.md) 开始。默认使用离线 Mock Agent，
-不需要模型 API Key：
+此工作区使用 **Mock 客服 + MySQL 8.4.13 + BGE/Chroma 混合检索**。SQLite 保留会话检查点。无需 Docker 或 Qwen 密钥。以下步骤适用于已配置好的本机工作区，公共仓库原始版本不含这些本地改动。
 
-```powershell
-.\scripts\setup_demo.cmd
-.\scripts\start_demo.cmd
-```
+1. 双击 [start_local.cmd](start_local.cmd)，等待 Demo started。访问 [就绪检查](http://127.0.0.1:8080/ready)，应显示 mysql 和 99441。
+2. 打开 [客服网页](http://127.0.0.1:8501)。初始密码在项目上一级受限目录 `support-mysql/登录账号.txt`。请勿分享或投屏。
+3. 用 `alice` 查询“订单 OL099422，手机号后四位 3623”，应返回“运输中”。退出并换用 `bob` 重试，应收到统一校验失败提示。用 bob 查询 OL099415、尾号 4882 应显示“已签收”。
+4. 停止整个实例用 [stop_local.cmd](stop_local.cmd)。仅停止应用用 `scripts/stop_demo.cmd`。
 
-浏览器访问 <http://127.0.0.1:8501>。
+|要了解的内容|入口|
+|---|---|
+|从网页体验到 API、SQL 实验|[从零学习](从零学习.md)|
+|登录、授权、账号分配与会话隔离|[JWT 权限隔离](JWT权限隔离.md)|
+|独立数据库、数据来源及连接方式|[MySQL 本地部署](MySQL本地部署.md)|
+|工单确认与词法缓存的前后对照|[优化说明](优化说明.md)|
+|项目介绍、技术追问与验证演示|[面试实战手册](面试实战手册.md)|
 
-运行项目相关测试与评测：
+## 本地改动与验证
 
-```powershell
-.\scripts\run_tests.cmd
-.\scripts\evaluate_rag.cmd
-.\.venv\Scripts\python.exe scripts\evaluate_agent.py
-```
+- **访问控制**　通过 `POST /auth/login` 获取有效期 30 分钟的 JWT。调用、流式输出、历史接口均按登录账号隔离。普通账号仅可操作明确分配的订单，管理员可浏览业务表。授权检查覆盖查询、退款和工单写入。旧匿名会话不会自动归属新账号。
+- **写操作**　Mock 将“我不确认”识别为取消，“确认后收费吗？”保留待办。只有白名单中的整句肯定回复才进入写入流程。数据库唯一键负责重复请求去重。
+- **数据与检索**　独立 MySQL 仅监听 `127.0.0.1:13306`。实测 99,441 个唯一 Olist 订单、112,650 条明细、0 条孤儿明细。ONNX Runtime 1.27.0 已恢复，16 个政策分块完成建库。
+- **测量口径**　上表是仓库报告。本机同一套 72 题混合检索 Hit@1 为 93.75%，Hit@3 为 100%，MRR@3 为 96.61%，越界拒答 8/8，预热后 P95 为 9.37 ms。另一组 360 次纯词法调用中，缓存优化让中位耗时从 1.0089 ms 降到 0.2274 ms，返回结果摘要一致。两组均不含端到端模型响应时间。
 
-切换至真实 Qwen Agent 时，仅在本地 `.env` 中填写 Key。可复制
-`.env.qwen.example`，不要将真实凭据提交到 Git。
+在项目根目录运行以下命令。客服模块最近一次为 **39 项通过**。账号联测需要运行中的 API 和初始账号文件，会创建测试会话并取消待办。
 
-## Docker + MySQL
+~~~powershell
+.\.venv\Scripts\python.exe -m pytest tests/customer_support -q
+.\.venv\Scripts\python.exe scripts/check_auth_local.py
+.\.venv\Scripts\python.exe scripts/benchmark_local.py
+~~~
 
-完整部署需要 Docker Desktop。项目不会提交 Olist 原始数据或生成后的数据库，数据准备
-方式见 [`docs/data/olist-dataset.md`](docs/data/olist-dataset.md)。
+## 在新环境中使用
 
-```powershell
-.\scripts\start_docker.cmd
-.\scripts\verify_docker.cmd
-.\scripts\verify_qwen_docker.cmd
-```
+[上游安装说明](START_HERE.md)适用于原始示例。迁移本地版还需同步本地源码改动、单独配置账号、MySQL 和模型缓存，参见[从零学习第五课](从零学习.md)。保留现有 `.env` 的数据库字段，切换 Qwen 时只补充所需模型参数。本机未验证真实 Qwen 调用。
 
-详细说明见 [`docs/deployment/docker-mysql.md`](docs/deployment/docker-mysql.md)。
+## Docker + MySQL（可选）
+
+[上游 Compose 说明](docs/deployment/docker-mysql.md)介绍容器编排和[数据准备](docs/data/olist-dataset.md)。JWT 版后端启动时读取工作目录中的 `.env.accounts`。该文件已排除构建上下文，需以只读方式单独挂载。调用业务接口的旧验证脚本也需要携带令牌。本轮验证范围为 Windows 独立实例。
 
 ## 主要目录
 
@@ -108,7 +113,7 @@ docs/                    数据、部署和问题排查记录
 
 - `.env`、数据库、原始数据、模型缓存、Chroma 数据和本地日志均被 Git 忽略。
 - Olist 数据为匿名公开数据；演示手机号后四位由匿名 ID 确定性生成，不是真实手机号。
-- API 支持 Bearer 鉴权，但本地 Compose 默认只绑定 `127.0.0.1`，未作为生产部署方案。
+- 业务接口要求 Bearer JWT。登录、健康与就绪探针可匿名访问。退出清除当前客户端会话，已复制的令牌在过期前仍有效。直接连接 MySQL 不受应用层 JWT 限制。
 - 当前尚未完成独立标注集验证、并发压测、线上监控和灾难恢复演练。
 
 ## 上游项目与许可证

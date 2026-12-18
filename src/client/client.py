@@ -29,6 +29,7 @@ class AgentClient:
         agent: str | None = None,
         timeout: float | None = None,
         get_info: bool = True,
+        token: str | None = None,
     ) -> None:
         """
         Initialize the client.
@@ -41,7 +42,7 @@ class AgentClient:
                 Default: True
         """
         self.base_url = base_url
-        self.auth_secret = os.getenv("AUTH_SECRET")
+        self.auth_secret = token or os.getenv("AUTH_SECRET")
         self.timeout = timeout
         self.info: ServiceMetadata | None = None
         self.agent: str | None = None

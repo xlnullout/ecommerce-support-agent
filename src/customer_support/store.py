@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from customer_support.auth import order_denial
+
 DEFAULT_DB_PATH = Path(os.getenv("CUSTOMER_SUPPORT_DB_PATH", "data/customer_support.db"))
 
 
@@ -91,6 +93,8 @@ def get_order_status(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Return an order only after the simple demo identity check succeeds."""
+    if denied := order_denial(order_id):
+        return denied
     if _use_mysql(db_path):
         from customer_support.mysql_store import get_order_status as get_mysql_order
 
@@ -137,6 +141,8 @@ def refund_eligibility(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Evaluate the intentionally simple seven-day demo policy."""
+    if denied := order_denial(order_id):
+        return denied
     if _use_mysql(db_path):
         from customer_support.mysql_store import refund_eligibility as mysql_refund_eligibility
 
@@ -190,6 +196,8 @@ def create_support_ticket(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create one ticket per idempotency key."""
+    if denied := order_denial(order_id):
+        return denied
     if _use_mysql(db_path):
         from customer_support.mysql_store import create_support_ticket as create_mysql_ticket
 

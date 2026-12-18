@@ -27,7 +27,7 @@ def _message_text(message: Any) -> str:
 
 
 def _order_id(text: str) -> str | None:
-    match = re.search(r"\bORD\d{4}\b", text.upper())
+    match = re.search(r"(?<![A-Z0-9])(?:ORD\d{4}|OL\d{6})(?![A-Z0-9])", text.upper())
     return match.group(0) if match else None
 
 
@@ -51,12 +51,13 @@ async def customer_support_node(state: CustomerSupportState) -> CustomerSupportS
     pending = state.get("pending_ticket")
 
     if pending:
-        if any(word in text for word in ("取消", "不要", "否")):
+        decision = text.rstrip("。！!").strip()
+        if decision in {"取消", "不要", "否", "不确认", "我不确认", "不同意", "不是"}:
             return {
                 "messages": [_ai("已取消，本次不会创建客服工单。")],
                 "pending_ticket": None,
             }
-        if any(word in text for word in ("确认", "同意", "好的", "是")):
+        if decision in {"确认", "同意", "好的", "是"}:
             result = create_support_ticket(
                 order_id=pending["order_id"],
                 category=pending["category"],

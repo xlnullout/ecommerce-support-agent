@@ -26,31 +26,6 @@ from voice import VoiceManager
 
 APP_TITLE = "电商智能客服与工单助手"
 APP_ICON = "🧰"
-USER_ID_COOKIE = "user_id"
-
-
-def get_or_create_user_id() -> str:
-    """Get the user ID from session state or URL parameters, or create a new one if it doesn't exist."""
-    # Check if user_id exists in session state
-    if USER_ID_COOKIE in st.session_state:
-        return st.session_state[USER_ID_COOKIE]
-
-    # Try to get from URL parameters using the new st.query_params
-    if USER_ID_COOKIE in st.query_params:
-        user_id = st.query_params[USER_ID_COOKIE]
-        st.session_state[USER_ID_COOKIE] = user_id
-        return user_id
-
-    # Generate a new user_id if not found
-    user_id = str(uuid.uuid4())
-
-    # Store in session state for this session
-    st.session_state[USER_ID_COOKIE] = user_id
-
-    # Also add to URL parameters so it can be bookmarked/shared
-    st.query_params[USER_ID_COOKIE] = user_id
-
-    return user_id
 
 
 async def main() -> None:
@@ -77,19 +52,16 @@ async def main() -> None:
         await asyncio.sleep(0.1)
         st.rerun()
 
-    # Get or create user ID
-    user_id = get_or_create_user_id()
+    from login_ui import require_login
 
+    load_dotenv()
+    agent_url = os.getenv("AGENT_URL") or f"http://{os.getenv('HOST', '127.0.0.1')}:{os.getenv('PORT', 8080)}"
+    session = require_login(agent_url)
+    user_id = session["username"]
     if "agent_client" not in st.session_state:
-        load_dotenv()
-        agent_url = os.getenv("AGENT_URL")
-        if not agent_url:
-            host = os.getenv("HOST", "0.0.0.0")
-            port = os.getenv("PORT", 8080)
-            agent_url = f"http://{host}:{port}"
         try:
             with st.spinner("Connecting to agent service..."):
-                st.session_state.agent_client = AgentClient(base_url=agent_url)
+                st.session_state.agent_client = AgentClient(base_url=agent_url, token=session["access_token"])
         except AgentClientError as e:
             st.error(f"Error connecting to agent service at {agent_url}: {e}")
             st.markdown("The service might be booting up. Try again in a few seconds.")
@@ -196,12 +168,9 @@ async def main() -> None:
             is_local = parsed_url.hostname in {"localhost", "127.0.0.1", "0.0.0.0"}
             if not st_base_url.startswith("https") and not is_local:
                 st_base_url = st_base_url.replace("http", "https")
-            # Include both thread_id and user_id in the URL for sharing to maintain user identity
-            chat_url = (
-                f"{st_base_url}?thread_id={st.session_state.thread_id}&{USER_ID_COOKIE}={user_id}"
-            )
+            chat_url = f"{st_base_url}?thread_id={urllib.parse.quote(st.session_state.thread_id, safe='')}"
             st.markdown(f"**Chat URL:**\n```text\n{chat_url}\n```")
-            st.info("Copy the above URL to share or revisit this chat")
+            st.info("该链接仅能由当前账号恢复对话")
 
         if st.button(":material/upload: Share/resume chat", use_container_width=True):
             share_chat_dialog()
@@ -310,7 +279,7 @@ async def main() -> None:
             st.stop()
 
     # If messages have been generated, show feedback widget
-    if len(messages) > 0 and st.session_state.last_message:
+    if session["role"] == "admin" and len(messages) > 0 and st.session_state.last_message:
         with st.session_state.last_message:
             await handle_feedback()
 

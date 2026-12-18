@@ -4,13 +4,12 @@ import logging
 import warnings
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from langchain_core._api import LangChainBetaWarning
 from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -24,6 +23,7 @@ from langsmith import uuid7
 
 from agents import DEFAULT_AGENT, AgentGraph, get_agent, get_all_agent_info, load_agent
 from core import settings
+from customer_support import auth
 from memory import initialize_database, initialize_store
 from schema import (
     ChatHistory,
@@ -97,17 +97,11 @@ def custom_generate_unique_id(route: APIRoute) -> str:
     return route.name
 
 
-def verify_bearer(
-    http_auth: Annotated[
-        HTTPAuthorizationCredentials | None,
-        Depends(HTTPBearer(description="Please provide AUTH_SECRET api key.", auto_error=False)),
-    ],
-) -> None:
-    if not settings.AUTH_SECRET:
-        return
-    auth_secret = settings.AUTH_SECRET.get_secret_value()
-    if not http_auth or http_auth.credentials != auth_secret:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
+def validate_scope(data: UserInput, agent_id: str):
+    if agent_id != DEFAULT_AGENT or data.agent_config:
+        raise HTTPException(403, "仅开放客服代理及受控配置")
+    if data.user_id is not None and data.user_id != auth.identity().name:
+        raise HTTPException(403, "不能指定其他用户")
 
 
 @asynccontextmanager
@@ -126,11 +120,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             if hasattr(store, "setup"):  # ignore: union-attr
                 await store.setup()
 
-            if not settings.AUTH_SECRET:
-                logger.warning(
-                    "AUTH_SECRET is not configured — all API endpoints are unauthenticated. "
-                    "Set AUTH_SECRET in your environment to enable bearer token authentication."
-                )
+            auth.config()
+            auth.api_running = True
 
             # Configure agents with both memory components and async loading
             agents = get_all_agent_info()
@@ -154,7 +145,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
 
 app = FastAPI(lifespan=lifespan, generate_unique_id_function=custom_generate_unique_id)
-router = APIRouter(dependencies=[Depends(verify_bearer)])
+app.post("/auth/login")(auth.login)
+router = APIRouter(dependencies=[Depends(auth.verify_bearer)])
 
 
 @router.get("/info")
@@ -162,7 +154,7 @@ async def info() -> ServiceMetadata:
     models = list(settings.AVAILABLE_MODELS)
     models.sort()
     return ServiceMetadata(
-        agents=get_all_agent_info(),
+        agents=[a for a in get_all_agent_info() if a.key == DEFAULT_AGENT],
         models=models,
         default_agent=DEFAULT_AGENT,
         default_model=settings.DEFAULT_MODEL,
@@ -175,8 +167,8 @@ async def _handle_input(user_input: UserInput, agent: AgentGraph) -> tuple[dict[
     Returns kwargs for agent invocation and the run_id.
     """
     run_id = uuid7()
-    thread_id = user_input.thread_id or str(uuid4())
-    user_id = user_input.user_id or str(uuid4())
+    thread_id = auth.scoped_thread(user_input.thread_id or str(uuid4()))
+    user_id = auth.identity().name
 
     configurable = {"thread_id": thread_id, "user_id": user_id}
     if user_input.model is not None:
@@ -188,16 +180,6 @@ async def _handle_input(user_input: UserInput, agent: AgentGraph) -> tuple[dict[
         langfuse_handler = CallbackHandler()
 
         callbacks.append(langfuse_handler)
-
-    if user_input.agent_config:
-        # Check for reserved keys (including 'model' even if not in configurable)
-        reserved_keys = {"thread_id", "user_id", "model"}
-        if overlap := reserved_keys & user_input.agent_config.keys():
-            raise HTTPException(
-                status_code=422,
-                detail=f"agent_config contains reserved keys: {overlap}",
-            )
-        configurable.update(user_input.agent_config)
 
     config = RunnableConfig(
         configurable=configurable,
@@ -243,6 +225,7 @@ async def invoke(user_input: UserInput, agent_id: str = DEFAULT_AGENT) -> ChatMe
     # in interrupt-agent, or a tool step in research-assistant), it's omitted. Arguably,
     # you'd want to include it. You could update the API to return a list of ChatMessages
     # in that case.
+    validate_scope(user_input, agent_id)
     agent: AgentGraph = get_agent(agent_id)
     kwargs, run_id = await _handle_input(user_input, agent)
 
@@ -425,13 +408,14 @@ async def stream(user_input: StreamInput, agent_id: str = DEFAULT_AGENT) -> Stre
 
     Set `stream_tokens=false` to return intermediate messages but not token-by-token.
     """
+    validate_scope(user_input, agent_id)
     return StreamingResponse(
         message_generator(user_input, agent_id),
         media_type="text/event-stream",
     )
 
 
-@router.post("/feedback")
+@router.post("/feedback", dependencies=[Depends(auth.admin_only)])
 async def feedback(feedback: Feedback) -> FeedbackResponse:
     """
     Record feedback for a run to LangSmith.
@@ -460,9 +444,9 @@ async def history(input: ChatHistoryInput) -> ChatHistory:
     agent: AgentGraph = get_agent(DEFAULT_AGENT)
     try:
         state_snapshot = await agent.aget_state(
-            config=RunnableConfig(configurable={"thread_id": input.thread_id})
+            config=RunnableConfig(configurable={"thread_id": auth.scoped_thread(input.thread_id)})
         )
-        messages: list[AnyMessage] = state_snapshot.values["messages"]
+        messages: list[AnyMessage] = state_snapshot.values.get("messages", [])
         chat_messages: list[ChatMessage] = [langchain_to_chat_message(m) for m in messages]
         return ChatHistory(messages=chat_messages)
     except Exception as e:
@@ -503,7 +487,7 @@ def readiness_check():
         raise HTTPException(status_code=503, detail="Business database is not ready") from error
 
 
-@app.get("/database/tables")
+@app.get("/database/tables", dependencies=[Depends(auth.admin_only)])
 def database_tables():
     """List tables for the local read-only database learning page."""
     from customer_support.mysql_store import list_database_tables
@@ -511,7 +495,7 @@ def database_tables():
     return {"tables": list_database_tables()}
 
 
-@app.get("/database/tables/{table}")
+@app.get("/database/tables/{table}", dependencies=[Depends(auth.admin_only)])
 def database_table_rows(
     table: str,
     limit: int = Query(default=20, ge=1, le=100),

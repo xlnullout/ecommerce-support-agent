@@ -101,3 +101,25 @@ async def test_ticket_requires_confirmation(isolated_business_db):
 
     assert "工单已创建" in confirmed["messages"][-1].content
     assert confirmed["pending_ticket"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "cancelled"),
+    [("我不确认", True), ("不是", True), ("不同意", True), ("取消！", True),
+     ("确认后收费吗？", False), ("先等等", False), ("这是怎么回事", False)],
+)
+async def test_no_implicit_approval(isolated_business_db, monkeypatch, reply, cancelled):
+    def unexpected_write(**kwargs):
+        pytest.fail("Unexpected ticket creation")
+
+    monkeypatch.setattr(customer_support_agent, "create_support_ticket", unexpected_write)
+    first = await customer_support_node(
+        {"messages": [HumanMessage(content="为 ORD1001 创建人工客服工单，手机号后四位 8821")]}
+    )
+    pending = first["pending_ticket"]
+    assert pending
+    result = await customer_support_node(
+        {"messages": [HumanMessage(content=reply)], "pending_ticket": pending}
+    )
+    assert result["pending_ticket"] == (None if cancelled else pending)

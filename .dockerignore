@@ -11,3 +11,5 @@ venv
 .venv
 *.db
 privatecredentials/*
+
+.env.accounts

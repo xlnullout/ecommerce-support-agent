@@ -13,7 +13,12 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 
-from customer_support.policy import POLICY_PATH, PolicySection, load_policy_sections
+from customer_support.policy import (
+    POLICY_PATH,
+    PolicySection,
+    load_policy_sections,
+    parse_policy_sections,
+)
 
 DEFAULT_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_CHROMA_PATH = Path("data/chroma")
@@ -119,13 +124,18 @@ def _search_units(text: str) -> set[str]:
     return {unit for unit in units if unit}
 
 
-def _lexical_score(query: str, document: Document) -> float:
-    query_units = _search_units(query)
-    if not query_units:
-        return 0.0
-    document_units = _search_units(f"{document.metadata.get('title', '')}{document.page_content}")
-    overlap = query_units & document_units
-    return len(overlap) / len(query_units)
+def _document_units(document: Document) -> frozenset[str]:
+    return frozenset(_search_units(f"{document.metadata.get('title', '')}{document.page_content}"))
+
+
+@lru_cache(maxsize=4)
+def _lexical_index(path: Path, content: str) -> tuple[tuple[Document, frozenset[str]], ...]:
+    """Cache policy snapshots by content. Never cache customer queries."""
+    return tuple(
+        (doc, _document_units(doc))
+        for section in parse_policy_sections(path, content)
+        for doc in split_section(section)
+    )
 
 
 class PolicyKnowledgeBase:
@@ -206,10 +216,14 @@ class PolicyKnowledgeBase:
             raise RuntimeError("ensure_index must run before search")
         return self._store.similarity_search_with_relevance_scores(query, k=limit)
 
-    def _lexical_ranking(self, query: str) -> list[tuple[Document, float]]:
-        if self._chunks is None:
-            raise RuntimeError("ensure_index must run before search")
-        scored = [(document, _lexical_score(query, document)) for document in self._chunks]
+    @staticmethod
+    def _lexical_ranking(
+        query: str, index: tuple[tuple[Document, frozenset[str]], ...]
+    ) -> list[tuple[Document, float]]:
+        units = _search_units(query)
+        if not units:
+            return []
+        scored = [(doc, len(units & tokens) / len(units)) for doc, tokens in index]
         return sorted(scored, key=lambda item: item[1], reverse=True)
 
     def search(
@@ -222,10 +236,18 @@ class PolicyKnowledgeBase:
         """Retrieve chunks, fuse rankings, and reject insufficiently relevant results."""
         if not query.strip():
             return []
-        self.ensure_index()
-        fetch_k = min(max(top_k * 3, 5), len(self._chunks or []))
+        if method == "lexical":
+            index = _lexical_index(self.policy_path, self.policy_path.read_text(encoding="utf-8"))
+            count = len(index)
+        else:
+            count = self.ensure_index()
+            index = (
+                tuple((doc, _document_units(doc)) for doc in self._chunks or [])
+                if method == "hybrid" else ()
+            )
+        fetch_k = min(max(top_k * 3, 5), count)
         dense = self._dense_ranking(query, fetch_k) if method in ("dense", "hybrid") else []
-        lexical = self._lexical_ranking(query) if method in ("lexical", "hybrid") else []
+        lexical = self._lexical_ranking(query, index) if index else []
 
         scores: dict[str, float] = {}
         documents: dict[str, Document] = {}
